@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+artifacts/
+*.deb
+*.zip
+*.log
+.env*
+*vnc*passwd*
+vnc-password.txt
+Xauthority
+manager-before.json
