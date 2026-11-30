@@ -4,14 +4,14 @@
 
 Version: 1.0.1. Run the **official UU client's normal graphical login interface** on an Ubuntu server without a physical monitor.
 
-This is not a login bypass or a command-line-only login method. It registers a real X11 session through PAM/logind, runs Xvfb and Openbox, and launches the official `/usr/bin/uuyc` client. Complete the normal QR-code or SMS verification through a noVNC page accessed over an SSH tunnel.
+This is not a login bypass or a command-line-only login method. Both modes run Xvfb and Openbox and launch the official `/usr/bin/uuyc` client. The default `seat` mode registers and activates a PAM/logind X11 session; the experimental `background` mode does not bind a TTY or activate a seat. Complete normal QR-code or SMS verification through noVNC over an SSH tunnel.
 
 ## Scope and limitations
 
 - Validated environment: **Ubuntu 24.04 x86_64 with official UU 4.48.7.27441-1**.
 - The reusable installer has not yet been tested end to end on a fresh server.
 - The installer accepts Ubuntu 22.04/24.04 amd64. Ubuntu 22.04 is a compatibility target, not a live-tested platform. Ubuntu 18.04/20.04, ARM, and ordinary Docker containers are outside this toolkit's scope.
-- Requires a full systemd host, PAM/logind, `seat0`, an available virtual terminal, an existing non-root Linux user, and sudo access.
+- Requires a full systemd host, an existing non-root Linux user, and sudo access for installation. `seat` mode additionally requires PAM/logind, `seat0`, and an available virtual terminal. `background` mode requires an available user systemd manager and a separately installed official client and dependencies.
 - Does not install a full GNOME desktop, modify global PAM configuration, disable AppArmor, or require a physical monitor. The official package may install its own AppArmor profile and start its root supervisor and socket.
 - This is a working compatibility approach, **not a headless mode officially supported by NetEase**. Future client versions may behave differently. Successful login does not mean remote audio/video, hardware encoding, or login persistence across reboots have all been validated.
 - **Does not include Tailscale, UU TURN relaying, VMess, or proxy services**, and does not change their configuration, ACLs, or firewall rules.
@@ -25,6 +25,43 @@ cd uu-headless-login
 ```
 
 The toolkit will not take over an existing UU graphical session. Before installing, make sure the target server has no UU session currently in use.
+
+## Choose the session mode
+
+- **`seat` (default):** for a dedicated server without a desktop in use. This is the previously validated login approach. It can change the active TTY and refuses existing graphical sessions. Existing configurations without a mode remain `seat` configurations.
+- **`background` (experimental):** for trying a virtual login window alongside an existing desktop. It uses its own user service and D-Bus session, does not activate or restore seats, and does not publish virtual-display variables into the user manager. This does not isolate the official system-level UU supervisor or its shared control socket. It cannot promise two independent official UU instances or compatibility with keyrings/portals. Use a separate VM when that isolation is required.
+
+### Background mode: install and run
+
+**This mode has not been validated on a GDM/GNOME test machine.** The official client must already be installed separately. Its installer may start services or a GUI on the existing desktop. Do not install it or interrupt an existing UU session merely to test this mode. The background installer never invokes apt or the official installer: it reports missing system packages for you to review and install separately. Packages are system-wide even though the virtual desktop runs as a non-root user.
+
+Required packages include `xvfb openbox x11vnc novnc websockify xauth fonts-wqy-microhei python3 dbus-user-session libpam-systemd iproute2 procps util-linux ca-certificates dbus-daemon`, plus official `uuyc`. Run the following from the chosen user's login session, replacing `ubuntu` as needed:
+
+```bash
+python3 install.py --check --mode background --user ubuntu
+sudo python3 install.py --install --mode background --user ubuntu
+uu-headless start
+uu-headless access
+uu-headless status
+```
+
+Enter `INSTALL` when prompted. Installation only adds toolkit files and reloads that user's manager; it does not start a session, enable startup, or enable linger. `--prepare` and `--vt` are not used in background mode. Display `:99` and ports `15900/16080` remain configurable; use identical options for preflight and installation. Existing UU GUI processes or another toolkit mode cause refusal, not takeover. Both modes share one toolkit installation and cannot be installed side by side; switching requires an explicit stop/uninstall/reinstall, never editing the mode of a running service.
+
+The root-owned unit is `/etc/systemd/user/uu-headless-login-background.service`, restricted to the configured user. Management is routed to that user's `systemctl --user`, even when invoked through sudo. Logs, passwords, Xauthority, and the private `desktop-baseline.json` are in `~/.local/share/uu-headless-login-background/`.
+
+```bash
+systemctl --user status uu-headless-login-background.service --no-pager
+journalctl --user -u uu-headless-login-background.service -n 80 --no-pager
+uu-headless stop
+```
+
+Use the SSH tunnel and noVNC URL in step 5 below. `uu-headless enable` only enables startup with the user manager; it does not enable linger or guarantee unattended boot/logout persistence. Do not enable it until compatibility is checked.
+
+The monitor records the actual active TTY, seats, and relevant user-manager display variables before launching the GUI. A change or loss of a previously readable baseline stops only this toolkit's processes, without switching back or rewriting the desktop environment. A user switch or logout can also trigger this guard; it does not establish UU as the cause. Missing TTY/seat monitoring is reported. This is after-the-fact detection, not a sandbox or a guarantee against transient changes by the official service. Failures never fall back to seat activation or the shared desktop bus.
+
+**Validation must be separate:** confirm the physical desktop and environment remain unchanged after start/stop; confirm login in noVNC; confirm online visibility from another device and actual port-mapping traffic. CLI `running`/`isLoggedIn` alone is not proof; the user-scoped CLI may not identify the private-bus GUI. Locking, logout, and reboot require their own checks. If the official backend cannot work in this mode, stop and use a VM instead of enabling foreground activation.
+
+The numbered steps below describe **seat mode** unless stated otherwise.
 
 ## 2. Run a read-only preflight check
 
@@ -144,7 +181,7 @@ Confirm login works before deciding whether to enable startup at boot. Login per
 - noVNC/websockify listens only on `127.0.0.1`; actual listener addresses are checked during startup.
 - Traditional VNC authentication supports only eight password characters. It is not a substitute for encrypted transport or authentication suitable for a public endpoint. **Always use an SSH tunnel; do not expose the service publicly.**
 - Other local users can reach loopback ports. This toolkit is not suitable for servers shared with untrusted tenants. VNC access controls the user's entire desktop, not just the login page.
-- Runtime data is stored in the desktop owner's `~/.local/share/uu-headless-login/`, with directory permissions `0700` and file permissions `0600`. It includes the access password, Xauthority, private logs, and environment recovery records. Do not upload it to GitHub, include it in archives, or share it with others.
+- Runtime data is stored in the desktop owner's `~/.local/share/uu-headless-login/` for seat mode, or `~/.local/share/uu-headless-login-background/` for background mode, with directory permissions `0700` and file permissions `0600`. It includes the access password, Xauthority, private logs, and environment recovery records. Do not upload it to GitHub, include it in archives, or share it with others.
 - Each start refreshes Xauthority. The existing random VNC password is retained for continued access, and passwords are not passed as command-line arguments.
 
 ## Uninstall this toolkit
@@ -153,7 +190,7 @@ Confirm login works before deciding whether to enable startup at boot. Login per
 sudo uu-headless uninstall
 ```
 
-This stops the toolkit, disables its startup at boot, and removes its own fixed scripts, unit file, and configuration. **It does not uninstall official `uuyc`, delete UU login data, remove apt dependencies, or automatically delete private logs and the VNC password.**
+This stops the configured toolkit mode, disables its startup, and removes its own fixed scripts, unit file, and configuration. Background uninstallation requires the target user's manager to be available so that it can stop and disable only its user service. **It does not uninstall official `uuyc`, delete UU login data, remove apt dependencies, or automatically delete private logs and the VNC password.**
 
 If you no longer need the remaining toolkit data, the desktop owner can manually delete `~/.local/share/uu-headless-login/` using a file manager. This is not the official UU account directory. Be careful not to delete unrelated directories.
 
@@ -162,6 +199,6 @@ If you no longer need the remaining toolkit data, the desktop owner can manually
 - **Existing GUI, display, or TTY conflict:** the toolkit deliberately refuses to take over. Do not reinstall over an active session; choose available resources or a dedicated headless server.
 - **Missing seat0 or PAM session:** ordinary containers are not supported. Check `loginctl`, `libpam-systemd`, D-Bus, and `/dev/tty2`. Do not modify global PAM configuration merely to hide warnings.
 - **Service exits:** inspect `sudo journalctl -u uu-headless-login.service -n 80 --no-pager` and the owner's private `xvfb.log`, `openbox.log`, `vnc.log`, `web.log`, and `uuyc.log` files. Logs may contain account information; redact them before sharing.
-- **Official backend is not running:** check `uuyc.service`, `uuyc.socket`, and that the logind session has `Type=x11` and `Active=yes`. Do not launch `uuyc_server` directly as root.
+- **Official backend is not running:** check `uuyc.service` and `uuyc.socket` without restarting them during someone else's session. In seat mode, also check that the logind session has `Type=x11` and `Active=yes`. Background mode does not create or activate such a session; do not activate a seat to work around failure. Do not launch `uuyc_server` directly as root.
 - **A newer official version is incompatible:** stop and review the changes. Do not disable security controls, blindly change version identifiers, or assume older account files can be copied between installations.
 - **Unexpected shutdown:** stale user-manager environment settings or display locks may remain. Normal shutdown conditionally restores settings changed by this toolkit. After an abnormal shutdown, inspect the private `manager-before.json` file before manual recovery; do not automatically delete unfamiliar lock files.

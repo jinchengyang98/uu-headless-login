@@ -15,6 +15,7 @@ import tempfile
 
 from common import CONFIG, INSTALL_DIR, UNIT, VERSION, check_host, free_resources, make_config
 from common import no_desktop_conflict, private_directory, run, unit_text
+from common import BACKGROUND_UNIT, is_background, check_user_manager, no_other_mode, service_command, unit_path
 
 ROOT = Path(__file__).resolve().parent
 PACKAGES = ['xvfb', 'openbox', 'x11vnc', 'novnc', 'websockify', 'xauth',
@@ -76,7 +77,7 @@ def account_config(args):
     name = args.user or os.environ.get('SUDO_USER') or os.environ.get('USER')
     if not name or name == 'root':
         raise RuntimeError('Specify --user EXISTING_NON_ROOT_USER')
-    return make_config(name, args.display, args.vt, args.vnc_port, args.web_port)
+    return make_config(name, args.display, args.vt, args.vnc_port, args.web_port, args.mode)
 
 
 def verify_sources():
@@ -87,22 +88,73 @@ def verify_sources():
             raise RuntimeError('Toolkit source differs from the release manifest: '+name)
 
 
+def installed_package(name):
+    result = run(['/usr/bin/dpkg-query', '-W', '-f=${Status}\t${Version}', name], check=False)
+    fields = result.stdout.split('\t')
+    return fields[1] if result.returncode == 0 and len(fields) == 2 and fields[0] == 'install ok installed' else None
+
+
+def background_requirements(config):
+    if not installed_package('uuyc') or not all(Path(path).is_file() for path in ('/usr/bin/uuyc', '/usr/bin/uuyc-cli')):
+        raise RuntimeError('Background mode requires official uuyc to be installed separately; its installer may affect the existing desktop')
+    missing = [name for name in [*PACKAGES, 'dbus-daemon'] if not installed_package(name)]
+    if missing:
+        raise RuntimeError('Install these system packages separately after review: '+ ' '.join(missing))
+    if not Path('/usr/bin/dbus-run-session').is_file():
+        raise RuntimeError('dbus-run-session is unavailable; no shared-bus fallback is allowed')
+    check_user_manager(config)
+
+
+def confirm_install(message):
+    print(message)
+    if not sys.stdin.isatty() or input('Type INSTALL to proceed: ').strip() != 'INSTALL':
+        raise RuntimeError('Installation not confirmed')
+
+
+def write_toolkit(config):
+    os.umask(0o022)
+    INSTALL_DIR.mkdir(mode=0o755)
+    CONFIG.parent.mkdir(mode=0o755)
+    for name in ('common.py', 'session.py', 'control.py'):
+        target = INSTALL_DIR/name
+        with target.open('xb') as handle:
+            handle.write((ROOT/name).read_bytes())
+        target.chmod(0o755 if name == 'control.py' else 0o644)
+    with CONFIG.open('x') as handle:
+        json.dump(config, handle, ensure_ascii=False, indent=2)
+        handle.write('\n')
+    CONFIG.chmod(0o644)
+    unit = unit_path(config)
+    with unit.open('x') as handle:
+        handle.write(unit_text(config))
+    unit.chmod(0o644)
+    os.symlink(str(INSTALL_DIR/'control.py'), '/usr/local/bin/uu-headless')
+    run(service_command(config, 'daemon-reload'))
+    print('Toolkit '+VERSION+' installed. Not started; boot startup and linger were NOT enabled.')
+    print('Next: uu-headless start; then uu-headless access' if is_background(config)
+          else 'Next: sudo uu-headless start; then sudo uu-headless access')
+
+
 def install(args, config):
     if os.geteuid() != 0:
         raise RuntimeError('Install requires sudo, but the desktop runs as the selected non-root user')
-    check_host()
+    check_host(config)
     no_desktop_conflict(config)
+    no_other_mode(config)
     free_resources(config)
-    if run(['/usr/bin/systemctl', 'is-active', '--quiet', 'uu-login-desktop.service'], check=False).returncode == 0:
-        raise RuntimeError('The earlier experimental session is active. Do not install over your current login.')
     destinations = [INSTALL_DIR, CONFIG.parent, Path('/etc/systemd/system')/UNIT,
-                    Path('/usr/local/bin/uu-headless')]
+                    Path('/etc/systemd/user')/BACKGROUND_UNIT, Path('/usr/local/bin/uu-headless')]
     if any(os.path.lexists(item) for item in destinations):
         raise RuntimeError('Toolkit paths already exist. No files were overwritten; use installed control commands.')
     verify_sources()
-    identity = run(['/usr/bin/dpkg-query', '-W', '-f=${Status}\t${Version}', 'uuyc'], check=False)
-    installed = identity.stdout.split('\t') if identity.returncode == 0 else []
-    installed_version = installed[1] if len(installed) == 2 and installed[0] == 'install ok installed' else None
+    if not unit_path(config).parent.is_dir():
+        raise RuntimeError('Systemd unit directory does not exist')
+    if is_background(config):
+        background_requirements(config)
+        confirm_install('Experimental background mode: install toolkit files only. No apt, official installer, service startup, desktop activation, or linger changes.')
+        write_toolkit(config)
+        return
+    installed_version = installed_package('uuyc')
     with tempfile.TemporaryDirectory(prefix='uu-headless-install-', dir='/var/tmp') as temp:
         os.chmod(temp, 0o755)
         targets = list(PACKAGES)
@@ -144,25 +196,7 @@ def install(args, config):
             raise RuntimeError('Installation not confirmed')
         subprocess.run([*apt, '--yes', 'install', *targets], check=True,
                        env={**ENV, 'DEBIAN_FRONTEND': 'noninteractive', 'NEEDRESTART_MODE': 'l'})
-    os.umask(0o022)
-    INSTALL_DIR.mkdir(mode=0o755)
-    CONFIG.parent.mkdir(mode=0o755)
-    for name in ('common.py', 'session.py', 'control.py'):
-        target = INSTALL_DIR/name
-        with target.open('xb') as handle:
-            handle.write((ROOT/name).read_bytes())
-        target.chmod(0o755 if name == 'control.py' else 0o644)
-    with CONFIG.open('x') as handle:
-        json.dump(config, handle, ensure_ascii=False, indent=2)
-        handle.write('\n')
-    CONFIG.chmod(0o644)
-    unit = Path('/etc/systemd/system')/UNIT
-    with unit.open('x') as handle:
-        handle.write(unit_text(config))
-    os.symlink(str(INSTALL_DIR/'control.py'), '/usr/local/bin/uu-headless')
-    run(['/usr/bin/systemctl', 'daemon-reload'])
-    print('Toolkit '+VERSION+' installed. Not started and not enabled for boot.')
-    print('Next: sudo uu-headless start; then sudo uu-headless access')
+    write_toolkit(config)
 
 
 def main():
@@ -174,19 +208,26 @@ def main():
     parser.add_argument('--review-dir', default=str(ROOT/'artifacts'))
     parser.add_argument('--use-installed-uuyc', action='store_true')
     parser.add_argument('--user')
+    parser.add_argument('--mode', choices=('seat', 'background'), default='seat',
+                        help='background: experimental user service, no TTY or desktop activation; requires preinstalled dependencies')
     parser.add_argument('--display', type=int, default=99)
-    parser.add_argument('--vt', type=int, default=2)
+    parser.add_argument('--vt', type=int, default=None, help='seat mode only, defaults to 2')
     parser.add_argument('--vnc-port', type=int, default=15900)
     parser.add_argument('--web-port', type=int, default=16080)
     args = parser.parse_args()
     if args.prepare:
+        if args.mode == 'background':
+            parser.error('background mode uses a separately installed official client; --prepare is not used')
         prepare(Path(args.review_dir).resolve())
     else:
         config = account_config(args)
         if args.check:
-            version = check_host()
+            version = check_host(config)
             no_desktop_conflict(config)
+            no_other_mode(config)
             free_resources(config)
+            if is_background(config):
+                background_requirements(config)
             print('Read-only preflight passed for Ubuntu '+version+'; no software installed or session started.')
         else:
             install(args, config)

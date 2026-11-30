@@ -4,14 +4,14 @@
 
 版本：1.0.1。用于在没有物理显示器的 Ubuntu 服务器上，运行**官方 UU 客户端的正常图形登录界面**。
 
-它不是免登录工具，也不是纯命令行登录。实现路径是：系统 PAM/logind 注册真实 X11 会话 → Xvfb 虚拟显示器 → Openbox → 官方 `/usr/bin/uuyc`，通过 SSH 转发的 noVNC 页面完成正常扫码/短信验证。
+它不是免登录工具，也不是纯命令行登录。两种模式都使用 Xvfb 和 Openbox 启动官方 `/usr/bin/uuyc`：默认 `seat` 模式注册并激活 PAM/logind X11 会话；实验性 `background` 模式不绑定 TTY，也不激活座位。通过 SSH 转发的 noVNC 页面完成正常扫码或短信验证。
 
 ## 范围与限制
 
 - 已验证环境：**Ubuntu 24.04 x86_64、官方 UU 4.48.7.27441-1**。
 - 通用安装器尚未在全新服务器上完成端到端验证。
 - 安装器允许 Ubuntu 22.04/24.04 amd64。22.04 是兼容目标，尚未实机验证；18.04、20.04、ARM、普通 Docker 容器不在本包支持范围。
-- 需要完整 systemd、PAM/logind、`seat0`、可用虚拟终端、已有的非 root Linux 用户和 sudo 权限。
+- 需要完整 systemd、已有的非 root Linux 用户和用于安装的 sudo 权限。`seat` 模式还需要 PAM/logind、`seat0` 和可用虚拟终端；`background` 模式需要可用的用户级 systemd 管理器，以及单独安装好的官方客户端和依赖。
 - 不安装完整 GNOME，不修改全局 PAM，不关闭 AppArmor，不要求物理显示器。官方软件本身可能安装其 AppArmor 规则、启动 root supervisor 和 socket。
 - 这是已经跑通的兼容方案，**不是网易官方承诺支持的 headless 模式**。未来官方版本可能改变行为。登录成功也不代表远程音视频、硬件编码和重启后保持登录已经全部验证。
 - **不包含 Tailscale、UU TURN 中转、VMess 或代理服务**；不修改它们的配置、ACL 或防火墙。
@@ -25,6 +25,43 @@ cd uu-headless-login
 ```
 
 工具不会接管已有的 UU 图形会话；安装前请确认目标服务器没有正在使用的 UU 会话。
+
+## 选择会话模式
+
+- **`seat`（默认）**：用于没有正在使用的桌面的专用服务器，这是此前验证过的登录方案。可能改变活动 TTY，遇到已有图形会话会拒绝启动。没有模式字段的旧配置仍按 `seat` 解释。
+- **`background`（实验性）**：用于在已有桌面旁尝试运行虚拟登录窗口。使用独立用户服务和 D-Bus 会话，不激活或恢复座位，不向用户管理器写入虚拟屏环境变量。这不能隔离官方 UU 系统级 supervisor 和共享控制 socket，也不保证两套官方 UU 独立共存或密钥环/portal 兼容性。需要强隔离时请用独立虚拟机。
+
+### 后台模式：安装与运行
+
+**此模式尚未在 GDM/GNOME 测试机验证。** 官方客户端必须先单独安装；它的安装程序可能启动服务或在现有桌面打开 GUI，不要为了测试而安装软件或中断正在使用的 UU 会话。后台安装器不会调用 apt 或官方安装程序：缺少系统依赖时只列出来，由你审核后单独安装。软件包是系统级安装，虚拟桌面进程才是以普通用户运行。
+
+需要 `xvfb openbox x11vnc novnc websockify xauth fonts-wqy-microhei python3 dbus-user-session libpam-systemd iproute2 procps util-linux ca-certificates dbus-daemon`，以及官方 `uuyc`。在选定普通用户的登录会话里操作，将 `ubuntu` 换成实际用户名：
+
+```bash
+python3 install.py --check --mode background --user ubuntu
+sudo python3 install.py --install --mode background --user ubuntu
+uu-headless start
+uu-headless access
+uu-headless status
+```
+
+按提示输入 `INSTALL`。安装只添加工具文件并重新加载该用户的管理器，不启动会话、不启用自启动或 linger。后台模式不用 `--prepare` 和 `--vt`；默认显示器 `:99`、端口 `15900/16080` 均可配置，预检与安装使用相同参数。已有 UU GUI 或另一工具模式运行时会拒绝，不接管。两种模式共用一个工具安装位置，不能并排安装；切换需要明确停止、卸载辅助工具后重装，不要修改运行中服务的模式字段。
+
+root 所有的单位文件位于 `/etc/systemd/user/uu-headless-login-background.service`，限制为配置中的用户运行。管理命令会转到该用户的 `systemctl --user`，即使通过 sudo 调用也是如此。日志、密码、Xauthority 和私有 `desktop-baseline.json` 存在 `~/.local/share/uu-headless-login-background/`。
+
+```bash
+systemctl --user status uu-headless-login-background.service --no-pager
+journalctl --user -u uu-headless-login-background.service -n 80 --no-pager
+uu-headless stop
+```
+
+网页登录使用下方第 5 步的 SSH 隧道和 noVNC 地址。`uu-headless enable` 只启用随用户管理器启动，不开启 linger，也不保证无人登录时开机可用或注销后保持运行；兼容性确认前不要启用。
+
+监测器在启动 GUI 前记录实际活动 TTY、座位和相关用户级显示环境。基线变化或原本可读的基线变得不可读时，只停止本工具进程，不切回座位、不重写桌面环境。用户主动切换或注销也可能触发保护，不能据此认定是 UU 导致。TTY/座位无法监测时会提示。这是事后检测，不是沙箱，也不能保证官方服务不会造成瞬时变化；失败绝不自动切换到前台激活或共享桌面总线。
+
+**需要分别验收**：启动/停止后物理桌面和环境不变；noVNC 内正常登录；另一台设备看到在线并实际通过端口映射传输数据。CLI 的 `running`/`isLoggedIn` 不足以证明成功，而且用户级 CLI 可能无法准确识别私有总线内的 GUI。锁屏、注销、重启需另外测试。若官方后端不兼容，应停止并使用虚拟机，不要开启前台激活兜底。
+
+下方编号步骤除特别说明外均为 **seat 模式**。
 
 ## 2. 只读预检
 
@@ -144,7 +181,7 @@ sudo uu-headless disable   # 取消开机启动，不停止当前会话
 - noVNC/websockify 只监听 `127.0.0.1`；启动时还会检查实际监听地址。
 - VNC 传统密码协议只支持 8 字符，不能代替加密传输或公共入口认证，因此**必须使用 SSH 隧道，不要公网暴露**。
 - 本机其他用户也可以接触 loopback 端口；不适合不可信多租户服务器。VNC 登录后可操作整个该用户的桌面，不只是扫码页面。
-- 运行数据放在桌面用户的 `~/.local/share/uu-headless-login/`，目录 `0700`，文件 `0600`。包含访问密码、Xauthority、私有日志和环境恢复记录；不要上传 GitHub、放进 ZIP 或发给别人。
+- seat 模式运行数据放在桌面用户的 `~/.local/share/uu-headless-login/`，background 模式使用 `~/.local/share/uu-headless-login-background/`；目录 `0700`，文件 `0600`。包含访问密码、Xauthority、私有日志和环境恢复记录；不要上传 GitHub、放进 ZIP 或发给别人。
 - 新启动会更新 Xauthority；已有随机 VNC 密码保留以便继续管理，不在命令行参数中泄露密码。
 
 ## 卸载这个辅助工具
@@ -153,7 +190,7 @@ sudo uu-headless disable   # 取消开机启动，不停止当前会话
 sudo uu-headless uninstall
 ```
 
-会先停止/取消开机启动本工具，再删除它自己的固定脚本、单位文件和配置。**不会卸载官方 `uuyc`，不会删除 UU 登录信息，不会清理 apt 依赖，也不会自动删除私有日志和 VNC 密码。**
+会先停止配置中的工具模式并取消自启动，再删除它自己的固定脚本、单位文件和配置。后台模式卸载需要目标用户管理器可用，以便仅停止和禁用对应的用户服务。**不会卸载官方 `uuyc`，不会删除 UU 登录信息，不会清理 apt 依赖，也不会自动删除私有日志和 VNC 密码。**
 
 如果你确认不再需要，可由桌面所属用户在文件管理器中手动删除 `~/.local/share/uu-headless-login/`。这不是官方 UU 的账户目录。不要误删其他软件目录。
 
@@ -162,6 +199,6 @@ sudo uu-headless uninstall
 - 已有 GUI/显示器/TTY 冲突：工具故意拒绝接管。不要在正在使用的机器上重装；选择空闲资源或专用无桌面服务器。
 - 缺少 seat0/PAM session：不适用普通容器。检查 `loginctl`、`libpam-systemd`、D-Bus 和 `/dev/tty2`。不要直接修改全局 PAM 来掩盖警告。
 - 服务退出：查看 `sudo journalctl -u uu-headless-login.service -n 80 --no-pager` 和用户私有目录中的 `xvfb.log`、`openbox.log`、`vnc.log`、`web.log`、`uuyc.log`。日志可能包含账号相关信息，分享前应脱敏。
-- 官方 backend 未运行：检查 `uuyc.service`、`uuyc.socket`、logind 会话的 `Type=x11` 和 `Active=yes`；不要直接以 root 启动 `uuyc_server`。
+- 官方 backend 未运行：检查 `uuyc.service`、`uuyc.socket`，不要在别人使用时重启它们。seat 模式还应检查 logind 会话的 `Type=x11` 和 `Active=yes`；background 模式不创建或激活这种会话，失败时不要用激活座位来绕过。不要直接以 root 启动 `uuyc_server`。
 - 新官方版本不兼容：先停下来审核；不关闭安全机制、不盲目修改版本号、不假设旧版本账号文件可以拷贝复用。
 - 非正常断电可能留下用户 systemd 环境或 display 锁；正常停止会有条件地恢复本工具改过的环境。异常情况下参考私有 `manager-before.json` 人工检查，不自动删除陌生锁文件。

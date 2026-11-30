@@ -9,3 +9,4 @@ artifacts/
 vnc-password.txt
 Xauthority
 manager-before.json
+desktop-baseline.json

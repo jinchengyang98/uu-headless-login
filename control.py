@@ -8,9 +8,10 @@ import sys
 
 sys.dont_write_bytecode = True
 
-from common import CONFIG, INSTALL_DIR, SAVED_SEAT, UNIT, check_host, free_resources, load_config
+from common import CONFIG, INSTALL_DIR, LAUNCHER, SAVED_SEAT, UNIT, check_host, free_resources, load_config
 from common import no_desktop_conflict, private_directory, properties, run, safe_read, sessions
 from common import user_directory, write_private
+from common import is_background, user_command, service_command, unit_name, unit_path, no_other_mode, check_user_manager
 
 
 def require_root():
@@ -22,7 +23,22 @@ def active_seat():
     return properties(['/usr/bin/loginctl', 'show-seat', 'seat0', '--property=ActiveSession']).get('ActiveSession', '')
 
 
+def require_seat_mode(config):
+    if is_background(config):
+        raise RuntimeError('Seat activation and restoration are forbidden in background mode')
+
+
+def require_manager(config):
+    if is_background(config):
+        if os.geteuid() not in (0, config['uid']):
+            raise RuntimeError('Only the configured desktop owner or root may manage this session')
+        check_user_manager(config)
+    else:
+        require_root()
+
+
 def activate(config):
+    require_seat_mode(config)
     require_root()
     main_pid = run(['/usr/bin/systemctl', 'show', UNIT, '--property=MainPID', '--value']).stdout.strip()
     matches = [item for item in sessions() if item.get('User') == str(config['uid'])
@@ -46,7 +62,8 @@ def activate(config):
     print('Virtual X11 session active. Open the SSH-forwarded login page; this does not imply UU login succeeded.')
 
 
-def restore_seat():
+def restore_seat(config):
+    require_seat_mode(config)
     require_root()
     if not SAVED_SEAT.exists():
         return
@@ -60,19 +77,14 @@ def restore_seat():
     SAVED_SEAT.unlink()
 
 
-def as_user(config, args):
-    if os.geteuid() == config['uid']:
-        return args
-    require_root()
-    return ['/usr/sbin/runuser', '-u', config['user'], '--', '/usr/bin/env',
-            'HOME='+config['home'], 'XDG_RUNTIME_DIR=/run/user/'+str(config['uid']),
-            'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus' % config['uid'], *args]
-
-
 def status(config):
-    print(run(['/usr/bin/systemctl', 'show', UNIT, '--property=ActiveState', '--property=SubState',
-               '--property=UnitFileState', '--property=MainPID'], check=False).stdout.strip())
-    result = run(as_user(config, ['/usr/bin/uuyc-cli', 'status', '--json']), timeout=20, check=False)
+    print('Mode: '+config.get('mode', 'seat'))
+    print('Service state describes the virtual display only; port mapping has not been verified.')
+    if is_background(config):
+        print('Official CLI status is user-scoped and may not identify this private-bus GUI; confirm login in noVNC.')
+    print(run(service_command(config, 'show', unit_name(config), '--property=ActiveState', '--property=SubState',
+               '--property=UnitFileState', '--property=MainPID'), check=False).stdout.strip())
+    result = run(user_command(config, ['/usr/bin/uuyc-cli', 'status', '--json']), timeout=20, check=False)
     for text in (result.stdout, result.stderr):
         try:
             value = json.loads(text)
@@ -88,14 +100,18 @@ def status(config):
 
 def uninstall(config):
     require_root()
-    unit = Path('/etc/systemd/system')/UNIT
+    unit = unit_path(config)
     if unit.is_symlink():
         raise RuntimeError('Unexpected symlink service file; refusing removal')
     text = safe_read(unit, owner=0)
-    if 'ExecStart=/usr/bin/python3 /opt/uu-headless-login/session.py' not in text:
-        raise RuntimeError('Unit does not belong to this toolkit')
-    run(['/usr/bin/systemctl', 'stop', UNIT], timeout=35)
-    run(['/usr/bin/systemctl', 'disable', UNIT])
+    expected = 'ExecStart=/usr/bin/python3 /opt/uu-headless-login/session.py'
+    if is_background(config):
+        expected += ' --background-launch'
+    if expected not in text.splitlines():
+        raise RuntimeError('Unit does not belong to this toolkit mode')
+    require_manager(config)
+    run(service_command(config, 'stop', unit_name(config)), timeout=35)
+    run(service_command(config, 'disable', unit_name(config)))
     unit.unlink()
     # Remove only the fixed files installed by this toolkit; never remove UU data or packages.
     for name in ('common.py', 'session.py', 'control.py'):
@@ -111,10 +127,10 @@ def uninstall(config):
         CONFIG.parent.rmdir()
     except OSError:
         pass
-    launcher = Path('/usr/local/bin/uu-headless')
+    launcher = LAUNCHER
     if launcher.is_symlink() and os.readlink(launcher) == str(INSTALL_DIR/'control.py'):
         launcher.unlink()
-    run(['/usr/bin/systemctl', 'daemon-reload'])
+    run(service_command(config, 'daemon-reload'))
     print('Toolkit removed. Official uuyc package, its service, accounts, logs and dependency packages were NOT deleted.')
     print('Toolkit access password and private logs are retained at '+str(user_directory(config)))
 
@@ -124,28 +140,32 @@ def main():
     parser.add_argument('action', choices=['check', 'start', 'stop', 'status', 'access',
         'enable', 'disable', 'uninstall', '_activate', '_restore-seat'])
     args = parser.parse_args()
-    if args.action == '_restore-seat':
-        restore_seat()
-        return
     config = load_config()
+    if args.action == '_restore-seat':
+        restore_seat(config)
+        return
     if args.action == 'check':
-        check_host()
+        check_host(config)
         no_desktop_conflict(config)
+        no_other_mode(config)
         free_resources(config)
+        if is_background(config):
+            check_user_manager(config)
         print('Host preflight passed. No changes made; this does not verify login or remote-control compatibility.')
     elif args.action == 'start':
-        require_root()
-        if run(['/usr/bin/systemctl', 'is-active', '--quiet', UNIT], check=False).returncode == 0:
+        require_manager(config)
+        if run(service_command(config, 'is-active', '--quiet', unit_name(config)), check=False).returncode == 0:
             print('This toolkit session is already running; it was not restarted.')
             return
-        check_host()
+        check_host(config)
         no_desktop_conflict(config)
+        no_other_mode(config)
         free_resources(config)
-        run(['/usr/bin/systemctl', 'start', UNIT], timeout=105)
-        print('Started. Run sudo uu-headless access for the private login URL and password.')
+        run(service_command(config, 'start', unit_name(config)), timeout=105)
+        print('Virtual display started; verify official login separately. Run uu-headless access as its owner or root.')
     elif args.action == 'stop':
-        require_root()
-        run(['/usr/bin/systemctl', 'stop', UNIT], timeout=35)
+        require_manager(config)
+        run(service_command(config, 'stop', unit_name(config)), timeout=35)
         print('Virtual GUI stopped without logging out or deleting official UU data. Official supervisor/socket were not disabled.')
     elif args.action == 'status':
         status(config)
@@ -162,9 +182,11 @@ def main():
         print('VNC access password (not your UU password): '+password)
         print('Alternatively forward remote port %d in Cursor. Do not expose this port publicly.' % config['web_port'])
     elif args.action in ('enable', 'disable'):
-        require_root()
-        run(['/usr/bin/systemctl', args.action, UNIT])
-        print('Boot setting changed; the current session was not started or restarted. Reboot login persistence must be tested separately.')
+        require_manager(config)
+        run(service_command(config, args.action, unit_name(config)))
+        print('Startup setting changed; current session not restarted. Linger was not changed; reboot/login persistence is unverified.')
+        if is_background(config):
+            print('User service startup depends on the user manager. Logout may stop it; this is not guaranteed unattended boot startup.')
     elif args.action == '_activate':
         activate(config)
     elif args.action == 'uninstall':

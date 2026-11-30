@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build only an explicit, reviewed source manifest; never archive runtime data."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -11,10 +12,8 @@ FILES = ('README.md', 'README.zh-CN.md', 'requirements.txt', '.gitignore', 'comm
          'install.py', 'session.py', 'control.py', 'build.py', 'tests/test_toolkit.py')
 
 
-def build():
+def build(manifest_only=False):
     root = Path(__file__).resolve().parent
-    output = root.parent/'uu-headless-login-dist'
-    output.mkdir(exist_ok=True)
     payloads = {}
     for name in FILES:
         file = root/name
@@ -24,6 +23,11 @@ def build():
     manifest = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True)+'\n').encode()
     (root/'SHA256SUMS.json').write_bytes(manifest_bytes)
+    if manifest_only:
+        print('Updated source manifest only; existing release archives were not modified.')
+        return
+    output = root.parent/'uu-headless-login-dist'
+    output.mkdir(exist_ok=True)
     payloads['SHA256SUMS.json'] = manifest_bytes
     target = output/('uu-headless-login-'+VERSION+'.zip')
     with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
@@ -51,4 +55,6 @@ def build():
 
 
 if __name__ == '__main__':
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--manifest-only', action='store_true', help='Refresh source checksums without replacing a release ZIP')
+    build(manifest_only=parser.parse_args().manifest_only)

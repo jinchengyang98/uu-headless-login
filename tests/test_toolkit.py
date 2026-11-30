@@ -7,7 +7,10 @@ import stat
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, MagicMock
+from contextlib import ExitStack, redirect_stdout
+import io
+import subprocess
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +23,7 @@ import session
 BASE_CONFIG = {'version': 1, 'user': 'tester', 'uid': 1001, 'home': '/home/tester',
                'display': 99, 'vt': 2, 'vnc_port': 15900, 'web_port': 16080}
 ACCOUNT = SimpleNamespace(pw_uid=1001, pw_dir='/home/tester')
+BACKGROUND_CONFIG = {**BASE_CONFIG, 'mode': 'background', 'vt': None}
 
 
 class ConfigTests(unittest.TestCase):
@@ -184,7 +188,7 @@ class ActivationTests(unittest.TestCase):
             common.write_private(saved, json.dumps({'previous': 'old', 'ours': 'ours'}))
             with patch.object(control, 'SAVED_SEAT', saved), patch.object(control, 'active_seat', return_value='new-user-desktop'), \
                  patch.object(control, 'safe_read', return_value=saved.read_text()):
-                control.restore_seat()
+                control.restore_seat(BASE_CONFIG)
             run.assert_not_called()
             self.assertFalse(saved.exists())
 
@@ -250,6 +254,343 @@ class PackageTests(unittest.TestCase):
         self.assertNotIn("'systemctl', 'start'", source)
         self.assertNotIn("'/usr/bin/systemctl', 'start'", source)
         self.assertNotIn("'/usr/bin/systemctl', 'enable'", source)
+
+
+class BackgroundConfigTests(unittest.TestCase):
+    def test_legacy_config_and_explicit_background(self):
+        with patch.object(common.pwd, 'getpwnam', return_value=ACCOUNT), patch.object(Path, 'is_dir', return_value=True):
+            self.assertFalse(common.is_background(common.validate(BASE_CONFIG)))
+            self.assertIsNone(common.make_config('tester', mode='background')['vt'])
+            self.assertEqual(common.make_config('tester')['vt'], 2)
+            for config in ({**BASE_CONFIG, 'mode': 'unknown'}, {**BASE_CONFIG, 'mode': 'background'}):
+                with self.assertRaises(ValueError):
+                    common.validate(config)
+            with self.assertRaises(ValueError):
+                common.make_config('tester', vt=2, mode='background')
+        self.assertNotEqual(common.user_directory(BASE_CONFIG), common.user_directory(BACKGROUND_CONFIG))
+
+    def test_user_unit_has_no_seat_operations(self):
+        with patch.object(common.pwd, 'getpwnam', return_value=ACCOUNT), patch.object(Path, 'is_dir', return_value=True):
+            text = common.unit_text(BACKGROUND_CONFIG)
+        for forbidden in ('PAMName=', 'TTYPath=', 'StandardInput=tty', 'TTYReset=', 'XDG_SEAT=',
+                          'XDG_VTNR=', 'XDG_SESSION_ID=', '_activate', '_restore-seat', 'ExecStartPost=', 'User='):
+            self.assertFalse(any(line.startswith(forbidden) for line in text.splitlines()), forbidden)
+        self.assertIn('ConditionUser=tester', text)
+        self.assertIn('NotifyAccess=all', text)
+        self.assertIn('KillMode=control-group', text)
+        self.assertIn('Restart=no', text)
+        self.assertIn('--background-launch', text)
+        self.assertEqual(common.unit_path(BACKGROUND_CONFIG), Path('/etc/systemd/user')/common.BACKGROUND_UNIT)
+        with tempfile.TemporaryDirectory() as temp:
+            unit = Path(temp)/common.BACKGROUND_UNIT
+            unit.write_text(text)
+            result = subprocess.run(['/usr/bin/systemd-analyze', '--user', 'verify', str(unit)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_background_does_not_require_seat_or_tty(self):
+        with patch.object(Path, 'read_text', return_value='ID=ubuntu\nVERSION_ID="24.04"\n'), \
+             patch.object(Path, 'is_dir', return_value=True), patch.object(common, 'run', return_value=SimpleNamespace(stdout='amd64\n')) as run, \
+             patch.object(common, 'properties') as props:
+            common.check_host(BACKGROUND_CONFIG)
+            props.assert_not_called()
+            self.assertEqual(run.call_count, 1)
+        with patch.object(Path, 'exists', side_effect=AssertionError('TTY must not be inspected')), \
+             patch.object(os.path, 'lexists', return_value=False), patch.object(socket, 'socket'):
+            common.free_resources(BACKGROUND_CONFIG)
+
+    def test_background_allows_desktop_but_not_uu(self):
+        with patch.object(common, 'sessions', side_effect=AssertionError('Must not reject existing desktop')), \
+             patch.object(common.os, 'geteuid', return_value=1001), patch.object(common, 'run') as run:
+            run.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0, stdout='inactive\n')]
+            common.no_desktop_conflict(BACKGROUND_CONFIG)
+            run.side_effect = [SimpleNamespace(returncode=0)]
+            with self.assertRaises(RuntimeError):
+                common.no_desktop_conflict(BACKGROUND_CONFIG)
+            run.side_effect = [SimpleNamespace(returncode=1), SimpleNamespace(returncode=0, stdout='activating\n')]
+            with self.assertRaisesRegex(RuntimeError, 'competing instance'):
+                common.no_desktop_conflict(BACKGROUND_CONFIG)
+
+    def test_other_mode_busy_or_unknown_is_rejected(self):
+        with patch.object(common, 'run', return_value=SimpleNamespace(returncode=0, stdout='inactive\n')) as run:
+            common.no_other_mode(BACKGROUND_CONFIG)
+            self.assertEqual(run.call_count, 2)
+            for value in ('active', 'activating', 'deactivating', ''):
+                run.return_value.stdout = value
+                with self.assertRaises(RuntimeError):
+                    common.no_other_mode(BACKGROUND_CONFIG)
+
+    def test_background_install_never_invokes_apt_or_installer(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(os, 'geteuid', return_value=0))
+            stack.enter_context(patch.object(os.path, 'lexists', return_value=False))
+            stack.enter_context(patch.object(Path, 'is_dir', return_value=True))
+            for name in ('check_host', 'no_desktop_conflict', 'no_other_mode', 'free_resources',
+                         'verify_sources', 'background_requirements', 'confirm_install'):
+                stack.enter_context(patch.object(install, name))
+            write = stack.enter_context(patch.object(install, 'write_toolkit'))
+            run = stack.enter_context(patch.object(install, 'run', side_effect=AssertionError('Unexpected external command')))
+            external = stack.enter_context(patch.object(subprocess, 'run', side_effect=AssertionError('Unexpected external command')))
+            install.install(SimpleNamespace(), BACKGROUND_CONFIG)
+            write.assert_called_once_with(BACKGROUND_CONFIG)
+            run.assert_not_called()
+            external.assert_not_called()
+
+    def test_write_background_toolkit_only_reloads_target_user(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            root = Path(temp)
+            scripts = root/'scripts'
+            config_path = root/'config'/'config.json'
+            unit = root/common.BACKGROUND_UNIT
+            stack.enter_context(patch.object(install, 'INSTALL_DIR', scripts))
+            stack.enter_context(patch.object(install, 'CONFIG', config_path))
+            stack.enter_context(patch.object(install, 'unit_path', return_value=unit))
+            stack.enter_context(patch.object(install, 'unit_text', return_value='[Service]\nStandardInput=null\n'))
+            stack.enter_context(patch.object(common.os, 'geteuid', return_value=1001))
+            symlink = stack.enter_context(patch.object(install.os, 'symlink'))
+            run = stack.enter_context(patch.object(install, 'run'))
+            previous_umask = os.umask(0o022)
+            stack.callback(os.umask, previous_umask)
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            install.write_toolkit(BACKGROUND_CONFIG)
+            self.assertEqual(json.loads(config_path.read_text())['mode'], 'background')
+            self.assertTrue(unit.exists())
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][-2:], ['--user', 'daemon-reload'])
+            symlink.assert_called_once()
+
+    def test_missing_official_or_dependencies_are_reported_only(self):
+        with patch.object(install, 'installed_package', return_value=None), patch.object(install, 'check_user_manager') as manager:
+            with self.assertRaisesRegex(RuntimeError, 'installed separately'):
+                install.background_requirements(BACKGROUND_CONFIG)
+            manager.assert_not_called()
+        with patch.object(install, 'installed_package', side_effect=lambda name: None if name == 'xvfb' else '1'), \
+             patch.object(Path, 'is_file', return_value=True), patch.object(install, 'check_user_manager') as manager:
+            with self.assertRaisesRegex(RuntimeError, 'xvfb'):
+                install.background_requirements(BACKGROUND_CONFIG)
+            manager.assert_not_called()
+
+
+class BackgroundSessionTests(unittest.TestCase):
+    def test_child_environment_is_private_and_does_not_mutate_source(self):
+        source = {key: 'host' for key in common.HOST_SESSION_KEYS}
+        source.update(DISPLAY=':0', XAUTHORITY='/host/auth', DBUS_SESSION_BUS_ADDRESS='unix:path=/tmp/private-bus',
+                      NOTIFY_SOCKET='/notify', UU_BACKGROUND_SESSION='1')
+        before = source.copy()
+        result = common.child_environment(BACKGROUND_CONFIG, source)
+        self.assertEqual(source, before)
+        for key in common.HOST_SESSION_KEYS:
+            self.assertNotIn(key, result)
+        self.assertNotIn('NOTIFY_SOCKET', result)
+        self.assertEqual(result['DISPLAY'], ':99')
+        self.assertEqual(result['QT_QPA_PLATFORM'], 'xcb')
+        self.assertEqual(result['DBUS_SESSION_BUS_ADDRESS'], 'unix:path=/tmp/private-bus')
+        self.assertEqual(result['XDG_RUNTIME_DIR'], '/run/user/1001')
+        self.assertIn('uu-headless-login-background', result['XAUTHORITY'])
+        with self.assertRaises(RuntimeError):
+            common.child_environment(BACKGROUND_CONFIG, {})
+
+    def test_background_entrypoint_requires_private_bus(self):
+        for arguments, environment in [([], {}), (['--background-child'], {}),
+                (['--background-child'], {'UU_BACKGROUND_SESSION': '1', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/run/user/1001/bus'})]:
+            with patch.object(sys, 'argv', ['session.py', *arguments]), patch.dict(os.environ, environment, clear=True), \
+                 patch.object(session, 'load_config', return_value=BACKGROUND_CONFIG), patch.object(os, 'getuid', return_value=1001), \
+                 patch.object(session.subprocess, 'Popen') as spawn:
+                with self.assertRaises(RuntimeError):
+                    session.main()
+                spawn.assert_not_called()
+
+    def test_failed_background_start_cleans_children_without_manager_restore(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            uid = os.getuid()
+            config = {**BACKGROUND_CONFIG, 'uid': uid, 'home': temp}
+            stack.enter_context(patch.object(sys, 'argv', ['session.py', '--background-child']))
+            stack.enter_context(patch.dict(os.environ, {'UU_BACKGROUND_SESSION': '1',
+                        'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/tmp/private-bus'}, clear=True))
+            stack.enter_context(patch.object(session, 'load_config', return_value=config))
+            for module, name in ((session, 'no_desktop_conflict'), (session, 'no_other_mode'), (common, 'free_resources')):
+                stack.enter_context(patch.object(module, name))
+            stack.enter_context(patch.object(session, 'desktop_baseline', return_value={'tty': 'tty7', 'seats': {}, 'manager': {}}))
+            run = stack.enter_context(patch.object(session, 'run'))
+            process = MagicMock()
+            process.poll.return_value = 1
+            spawn = stack.enter_context(patch.object(session.subprocess, 'Popen', return_value=process))
+            stack.enter_context(patch.object(session.ctypes.util, 'find_library', return_value='libX11.so'))
+            stack.enter_context(patch.object(session.ctypes, 'CDLL', return_value=MagicMock()))
+            stack.enter_context(patch.object(session.signal, 'signal'))
+            previous_umask = os.umask(0o077)
+            stack.callback(os.umask, previous_umask)
+            restore = stack.enter_context(patch.object(session, 'restore_manager'))
+            notify = stack.enter_context(patch.object(session, 'notify'))
+            with self.assertRaisesRegex(RuntimeError, 'Xvfb exited'):
+                session.main()
+            process.wait.assert_called_once()
+            restore.assert_not_called()
+            notify.assert_not_called()
+            self.assertEqual(spawn.call_count, 1)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][0], '/usr/bin/xauth')
+            self.assertNotIn('XDG_SEAT', spawn.call_args.kwargs['env'])
+            self.assertEqual(spawn.call_args.kwargs['env']['DBUS_SESSION_BUS_ADDRESS'], 'unix:path=/tmp/private-bus')
+
+    def test_private_bus_launcher_clears_host_identity_and_no_fallback(self):
+        source = {key: 'host' for key in common.HOST_SESSION_KEYS}
+        source.update(DISPLAY=':0', XAUTHORITY='/host/auth', DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/1001/bus')
+        with patch.dict(os.environ, source, clear=True), patch.object(os, 'getuid', return_value=1001), \
+             patch.object(session, 'no_desktop_conflict'), patch.object(session, 'no_other_mode'), \
+             patch.object(os, 'execve', side_effect=OSError('exec failed')) as execute:
+            with self.assertRaisesRegex(OSError, 'exec failed'):
+                session.private_bus_launch(BACKGROUND_CONFIG)
+            self.assertEqual(os.environ['DISPLAY'], ':0')
+            self.assertEqual(execute.call_count, 1)
+            executable, args, environment = execute.call_args.args
+            self.assertEqual(executable, '/usr/bin/dbus-run-session')
+            self.assertIn('--background-child', args)
+            for key in (*common.HOST_SESSION_KEYS, 'DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS'):
+                self.assertNotIn(key, environment)
+
+    def test_background_never_publishes_manager_environment(self):
+        with patch.object(session, 'manager_values') as values, patch.object(session, 'run') as run, \
+             patch.object(session, 'write_private') as write:
+            self.assertEqual(session.publish_manager(BACKGROUND_CONFIG, Path('/unused'), None), (None, {}))
+            values.assert_not_called()
+            run.assert_not_called()
+            write.assert_not_called()
+
+    def test_seat_publish_failure_still_attempts_scoped_recovery(self):
+        with patch.object(session, 'manager_values', return_value={'DISPLAY': ':0'}), \
+             patch.object(session, 'write_private'), patch.object(session, 'run', side_effect=RuntimeError('publish failed')), \
+             patch.object(session, 'restore_manager') as restore:
+            with self.assertRaisesRegex(RuntimeError, 'publish failed'):
+                session.publish_manager(BASE_CONFIG, Path('/unused'), 'session-test')
+            restore.assert_called_once_with({'DISPLAY': ':0'}, common.user_environment(BASE_CONFIG, 'session-test'))
+
+    def test_baseline_records_actual_tty_and_only_display_environment(self):
+        def output(args, **_kwargs):
+            if 'list-seats' in args:
+                return SimpleNamespace(stdout='seat0\n')
+            if 'show-seat' in args:
+                return SimpleNamespace(stdout='session-current\n')
+            return SimpleNamespace(stdout='DISPLAY=:0\nWAYLAND_DISPLAY=wayland-0\nAPI_TOKEN=not-for-baseline\nXDG_ACTIVATION_TOKEN=not-for-baseline\n')
+        with patch.object(Path, 'read_text', return_value='tty7\n'), patch.object(session, 'run', side_effect=output) as run, \
+             patch.object(common.os, 'geteuid', return_value=1001):
+            baseline = session.desktop_baseline(BACKGROUND_CONFIG)
+        self.assertEqual(baseline['tty'], 'tty7')
+        self.assertEqual(baseline['seats'], {'seat0': 'session-current'})
+        self.assertEqual(baseline['manager'], {'DISPLAY': ':0', 'WAYLAND_DISPLAY': 'wayland-0'})
+        self.assertTrue(all('activate' not in call.args[0] for call in run.call_args_list))
+
+    def test_baseline_change_fails_without_restoration(self):
+        baseline = {'tty': 'tty7', 'seats': {'seat0': 'a'}, 'manager': {'DISPLAY': ':0'}}
+        for key, changed in [('tty', 'tty8'), ('seats', {'seat0': 'b'}), ('manager', {'DISPLAY': ':99'}), ('tty', None)]:
+            with self.subTest(key=key), patch.object(session, 'desktop_baseline', return_value={**baseline, key: changed}), \
+                 patch.object(session, 'run') as run, patch.object(session, 'restore_manager') as restore:
+                with self.assertRaisesRegex(RuntimeError, 'Cause unknown'):
+                    session.check_baseline(BACKGROUND_CONFIG, baseline)
+                run.assert_not_called()
+                restore.assert_not_called()
+        with patch.object(session, 'desktop_baseline', return_value=baseline):
+            session.check_baseline(BACKGROUND_CONFIG, {**baseline, 'tty': None})
+
+    def test_cleanup_uses_only_owned_children(self):
+        running = MagicMock()
+        running.poll.return_value = None
+        exited = MagicMock()
+        exited.poll.return_value = 0
+        with patch.object(session, 'run', side_effect=AssertionError('No global process commands')):
+            session.stop_children([('xvfb', running), ('web', exited)])
+        running.terminate.assert_called_once()
+        exited.terminate.assert_not_called()
+        running.wait.assert_called_once()
+
+
+class BackgroundControlTests(unittest.TestCase):
+    def test_internal_seat_entrypoints_are_forbidden(self):
+        for function in (control.activate, control.restore_seat):
+            with patch.object(control, 'run') as run, patch.object(control, 'active_seat') as seat:
+                with self.assertRaisesRegex(RuntimeError, 'forbidden'):
+                    function(BACKGROUND_CONFIG)
+                run.assert_not_called()
+                seat.assert_not_called()
+        for action in ('_activate', '_restore-seat'):
+            with patch.object(sys, 'argv', ['control.py', action]), patch.object(control, 'load_config', return_value=BACKGROUND_CONFIG), \
+                 patch.object(control, 'run') as run:
+                with self.assertRaises(RuntimeError):
+                    control.main()
+                run.assert_not_called()
+
+    def test_user_service_routing_and_owner_check(self):
+        with patch.object(common.os, 'geteuid', return_value=1001):
+            command = common.service_command(BACKGROUND_CONFIG, 'stop', common.BACKGROUND_UNIT)
+        self.assertIn('--user', command)
+        self.assertEqual(command[-2:], ['stop', common.BACKGROUND_UNIT])
+        self.assertNotIn(common.UNIT, command)
+        with patch.object(common.os, 'geteuid', return_value=0):
+            command = common.service_command(BACKGROUND_CONFIG, 'start', common.BACKGROUND_UNIT)
+        self.assertEqual(command[:4], ['/usr/sbin/runuser', '-u', 'tester', '--'])
+        with patch.object(common.os, 'geteuid', return_value=2000), self.assertRaises(RuntimeError):
+            common.service_command(BACKGROUND_CONFIG, 'stop', common.BACKGROUND_UNIT)
+
+    def test_stop_and_enable_only_address_background_service(self):
+        for action in ('stop', 'enable', 'disable'):
+            with patch.object(sys, 'argv', ['control.py', action]), patch.object(control, 'load_config', return_value=BACKGROUND_CONFIG), \
+                 patch.object(common.os, 'geteuid', return_value=1001), patch.object(control, 'check_user_manager'), \
+                 patch.object(control, 'run') as run, redirect_stdout(io.StringIO()):
+                control.main()
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0][-2:], [action, common.BACKGROUND_UNIT])
+                self.assertIn('--user', run.call_args.args[0])
+
+    def test_start_failure_never_falls_back(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sys, 'argv', ['control.py', 'start']))
+            stack.enter_context(patch.object(control, 'load_config', return_value=BACKGROUND_CONFIG))
+            stack.enter_context(patch.object(common.os, 'geteuid', return_value=1001))
+            for name in ('check_user_manager', 'check_host', 'no_desktop_conflict', 'no_other_mode', 'free_resources'):
+                stack.enter_context(patch.object(control, name))
+            run = stack.enter_context(patch.object(control, 'run', side_effect=[SimpleNamespace(returncode=3),
+                   subprocess.CalledProcessError(1, ['systemctl', '--user', 'start'])]))
+            with self.assertRaises(subprocess.CalledProcessError):
+                control.main()
+            self.assertEqual(run.call_count, 2)
+            self.assertTrue(all(common.BACKGROUND_UNIT in call.args[0] and '--user' in call.args[0] for call in run.call_args_list))
+
+    def test_background_uninstall_removes_only_its_files_and_unit(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+            root = Path(temp)
+            scripts = root/'scripts'
+            scripts.mkdir()
+            for name in ('common.py', 'session.py', 'control.py'):
+                (scripts/name).write_text('toolkit')
+            config_path = root/'config'/'config.json'
+            config_path.parent.mkdir()
+            config_path.write_text('{}')
+            unit = root/common.BACKGROUND_UNIT
+            unit.write_text('ExecStart=/usr/bin/python3 /opt/uu-headless-login/session.py --background-launch\n')
+            other_unit = root/common.UNIT
+            other_unit.write_text('do not touch')
+            private = root/'vnc-password.txt'
+            private.write_text('do not touch')
+            launcher = root/'uu-headless'
+            launcher.symlink_to(scripts/'control.py')
+            stack.enter_context(patch.object(control, 'LAUNCHER', launcher))
+            stack.enter_context(patch.object(control, 'INSTALL_DIR', scripts))
+            stack.enter_context(patch.object(control, 'CONFIG', config_path))
+            stack.enter_context(patch.object(control, 'unit_path', return_value=unit))
+            stack.enter_context(patch.object(control, 'safe_read', return_value=unit.read_text()))
+            stack.enter_context(patch.object(control, 'require_root'))
+            stack.enter_context(patch.object(control, 'require_manager'))
+            stack.enter_context(patch.object(common.os, 'geteuid', return_value=1001))
+            run = stack.enter_context(patch.object(control, 'run'))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            control.uninstall(BACKGROUND_CONFIG)
+            self.assertFalse(unit.exists())
+            self.assertFalse(config_path.exists())
+            self.assertFalse(scripts.exists())
+            self.assertTrue(other_unit.exists())
+            self.assertTrue(private.exists())
+            self.assertEqual([call.args[0][-2:] for call in run.call_args_list[:2]],
+                             [['stop', common.BACKGROUND_UNIT], ['disable', common.BACKGROUND_UNIT]])
+            self.assertEqual(run.call_args_list[-1].args[0][-2:], ['--user', 'daemon-reload'])
 
 
 if __name__ == '__main__':
