@@ -6,8 +6,8 @@
 
 ## 范围与限制
 
-- 既有方案已在 **Ubuntu 24.04 x86_64、官方 UU 4.48.7.27441-1** 上实际完成登录，且 `isLoggedIn=true`、`serviceStatus=running`。
-- 本工具包做过离线自动化测试、服务文件校验和当前机器上的只读冲突检查；为保护现有连接，**没有在当前机器替换原会话，也没有在另一台干净服务器上端到端安装验证**。
+- 已验证环境：**Ubuntu 24.04 x86_64、官方 UU 4.48.7.27441-1**。
+- 通用安装器尚未在全新服务器上完成端到端验证。
 - 安装器允许 Ubuntu 22.04/24.04 amd64。22.04 是兼容目标，尚未实机验证；18.04、20.04、ARM、普通 Docker 容器不在本包支持范围。
 - 需要完整 systemd、PAM/logind、`seat0`、可用虚拟终端、已有的非 root Linux 用户和 sudo 权限。
 - 不安装完整 GNOME，不修改全局 PAM，不关闭 AppArmor，不要求物理显示器。官方软件本身可能安装其 AppArmor 规则、启动 root supervisor 和 socket。
@@ -15,17 +15,14 @@
 - **不包含 Tailscale、UU TURN 中转、VMess 或代理服务**；不修改它们的配置、ACL 或防火墙。
 - 每台机器应由你正常重新登录。不会复制已有机器的账号、授权、设备身份或会话令牌。
 
-## 1. 上传并解压
-
-将 `uu-headless-login-1.0.0.zip` 和旁边的 `.sha256` 文件上传到新服务器，在两者所在目录执行：
+## 1. 下载源码
 
 ```bash
-sha256sum -c uu-headless-login-1.0.0.zip.sha256
-unzip uu-headless-login-1.0.0.zip
+git clone https://github.com/jinchengyang98/uu-headless-login.git
 cd uu-headless-login
 ```
 
-不要在已运行此次实验版 UU 虚拟会话的机器上直接覆盖安装。工具会拒绝接管已有 GUI 或冲突显示器，而不是帮你停止它们。
+工具不会接管已有的 UU 图形会话；安装前请确认目标服务器没有正在使用的 UU 会话。
 
 ## 2. 只读预检
 
@@ -147,7 +144,6 @@ sudo uu-headless disable   # 取消开机启动，不停止当前会话
 - 本机其他用户也可以接触 loopback 端口；不适合不可信多租户服务器。VNC 登录后可操作整个该用户的桌面，不只是扫码页面。
 - 运行数据放在桌面用户的 `~/.local/share/uu-headless-login/`，目录 `0700`，文件 `0600`。包含访问密码、Xauthority、私有日志和环境恢复记录；不要上传 GitHub、放进 ZIP 或发给别人。
 - 新启动会更新 Xauthority；已有随机 VNC 密码保留以便继续管理，不在命令行参数中泄露密码。
-- 本 ZIP 采用明确文件白名单构建，不包含官方 deb、UU 用户目录、VNC 密码、日志、二维码、SSH 私钥或测试服务器地址。
 
 ## 卸载这个辅助工具
 
@@ -167,14 +163,3 @@ sudo uu-headless uninstall
 - 官方 backend 未运行：检查 `uuyc.service`、`uuyc.socket`、logind 会话的 `Type=x11` 和 `Active=yes`；不要直接以 root 启动 `uuyc_server`。
 - 新官方版本不兼容：先停下来审核；不关闭安全机制、不盲目修改版本号、不假设旧版本账号文件可以拷贝复用。
 - 非正常断电可能留下用户 systemd 环境或 display 锁；正常停止会有条件地恢复本工具改过的环境。异常情况下参考私有 `manager-before.json` 人工检查，不自动删除陌生锁文件。
-
-## 开发和重新打包
-
-运行脚本仅使用 Python 标准库，不需 pip 包。系统依赖在 `install.py` 的 `PACKAGES` 中集中声明，由 Ubuntu 的受信 apt 仓库解析版本，不跨发行版强行锁死版本。
-
-```bash
-python3 -B -m unittest discover -s tests -v
-python3 -B build.py
-```
-
-构建产物写到源码相邻的 `uu-headless-login-dist/`，包含 ZIP、SHA-256 和独立文件清单。重新打包也只会包含白名单源码，不会纳入 `artifacts/`、运行数据或未知文件。
