@@ -1,46 +1,48 @@
-# 官方 UU Linux 无物理显示器登录工具包
+# Headless Login Toolkit for the Official UU Linux Client
 
-版本：1.0.0。用于在没有物理显示器的 Ubuntu 服务器上，运行**官方 UU 客户端的正常图形登录界面**。
+[**English**](README.md) | [简体中文](README.zh-CN.md)
 
-它不是免登录工具，也不是纯命令行登录。实现路径是：系统 PAM/logind 注册真实 X11 会话 → Xvfb 虚拟显示器 → Openbox → 官方 `/usr/bin/uuyc`，通过 SSH 转发的 noVNC 页面完成正常扫码/短信验证。
+Version: 1.0.1. Run the **official UU client's normal graphical login interface** on an Ubuntu server without a physical monitor.
 
-## 范围与限制
+This is not a login bypass or a command-line-only login method. It registers a real X11 session through PAM/logind, runs Xvfb and Openbox, and launches the official `/usr/bin/uuyc` client. Complete the normal QR-code or SMS verification through a noVNC page accessed over an SSH tunnel.
 
-- 已验证环境：**Ubuntu 24.04 x86_64、官方 UU 4.48.7.27441-1**。
-- 通用安装器尚未在全新服务器上完成端到端验证。
-- 安装器允许 Ubuntu 22.04/24.04 amd64。22.04 是兼容目标，尚未实机验证；18.04、20.04、ARM、普通 Docker 容器不在本包支持范围。
-- 需要完整 systemd、PAM/logind、`seat0`、可用虚拟终端、已有的非 root Linux 用户和 sudo 权限。
-- 不安装完整 GNOME，不修改全局 PAM，不关闭 AppArmor，不要求物理显示器。官方软件本身可能安装其 AppArmor 规则、启动 root supervisor 和 socket。
-- 这是已经跑通的兼容方案，**不是网易官方承诺支持的 headless 模式**。未来官方版本可能改变行为。登录成功也不代表远程音视频、硬件编码和重启后保持登录已经全部验证。
-- **不包含 Tailscale、UU TURN 中转、VMess 或代理服务**；不修改它们的配置、ACL 或防火墙。
-- 每台机器应由你正常重新登录。不会复制已有机器的账号、授权、设备身份或会话令牌。
+## Scope and limitations
 
-## 1. 下载源码
+- Validated environment: **Ubuntu 24.04 x86_64 with official UU 4.48.7.27441-1**.
+- The reusable installer has not yet been tested end to end on a fresh server.
+- The installer accepts Ubuntu 22.04/24.04 amd64. Ubuntu 22.04 is a compatibility target, not a live-tested platform. Ubuntu 18.04/20.04, ARM, and ordinary Docker containers are outside this toolkit's scope.
+- Requires a full systemd host, PAM/logind, `seat0`, an available virtual terminal, an existing non-root Linux user, and sudo access.
+- Does not install a full GNOME desktop, modify global PAM configuration, disable AppArmor, or require a physical monitor. The official package may install its own AppArmor profile and start its root supervisor and socket.
+- This is a working compatibility approach, **not a headless mode officially supported by NetEase**. Future client versions may behave differently. Successful login does not mean remote audio/video, hardware encoding, or login persistence across reboots have all been validated.
+- **Does not include Tailscale, UU TURN relaying, VMess, or proxy services**, and does not change their configuration, ACLs, or firewall rules.
+- Sign in normally on each server. Existing account data, authorizations, device identities, and session tokens are not copied between machines.
+
+## 1. Get the source
 
 ```bash
 git clone https://github.com/jinchengyang98/uu-headless-login.git
 cd uu-headless-login
 ```
 
-工具不会接管已有的 UU 图形会话；安装前请确认目标服务器没有正在使用的 UU 会话。
+The toolkit will not take over an existing UU graphical session. Before installing, make sure the target server has no UU session currently in use.
 
-## 2. 只读预检
+## 2. Run a read-only preflight check
 
-下面命令假设你使用的非 root 用户名是 `ubuntu`，请按实际替换。使用 root SSH 登录时，也必须指定一个已有普通用户。
+The examples use `ubuntu` as the non-root username. Replace it with your actual user. Even when connecting over SSH as root, you must specify an existing non-root user.
 
 ```bash
 python3 install.py --check --user ubuntu
 ```
 
-默认使用显示器 `:99`、虚拟终端 `tty2`、VNC 端口 `15900`、网页端口 `16080`。如果这些资源被占用，在检查和安装两条命令中使用相同参数：
+The defaults are display `:99`, virtual terminal `tty2`, VNC port `15900`, and web port `16080`. If these resources are occupied, use the same custom options for both the check and installation commands:
 
 ```bash
 python3 install.py --check --user ubuntu --display 98 --vt 3 --vnc-port 15901 --web-port 16081
 ```
 
-遇到真实桌面会话时应改用另一台无桌面的服务器，不要为了通过检查强行关闭当前桌面。工具不会自动删除 X11 锁文件，也不会自动占用已登录的虚拟终端。
+If a real desktop session is present, use a different headless server rather than forcibly closing the desktop just to pass the check. The toolkit will not automatically delete X11 lock files or take over virtual terminals with existing login sessions.
 
-## 3. 下载并审核官方包
+## 3. Download and review the official package
 
 ```bash
 sudo apt-get update
@@ -48,118 +50,118 @@ sudo apt-get install --no-install-recommends python3 curl ca-certificates unzip
 python3 install.py --prepare
 ```
 
-`--prepare` **只下载，不执行安装器、不运行 deb 中的维护脚本**。固定使用官方 HTTPS 下载入口，并要求跳转也为 HTTPS：
+`--prepare` **only downloads and prepares files for review; it does not install the package or execute its maintainer scripts**. It uses the official HTTPS download endpoint and requires redirects to use HTTPS as well:
 
 - <https://api.nrd.nie.163.com/api/v1/release/dl/8?channel=gwqd>
-- 官方安装入口：<https://uuyc.163.com/install.sh>
-- 官方说明：<https://uuyc.163.com/help/linux_test.html>
+- Official installer: <https://uuyc.163.com/install.sh>
+- Official documentation: <https://uuyc.163.com/help/linux_test.html>
 
-下载的是当时官方提供的版本，不保证永远为本次测试版本。检查 `artifacts/package-review.json` 里的包名、架构、版本、依赖和 SHA-256。用编辑器查看同目录的 `control.txt`、`preinst.txt`、`postinst.txt`、`prerm.txt`、`postrm.txt` 等实际存在的维护脚本。
+The download is whichever version the vendor currently provides, not necessarily the version validated above. Check the package name, architecture, version, dependencies, and SHA-256 in `artifacts/package-review.json`. Use an editor to review the extracted maintainer scripts in the same directory, such as `control.txt`, `preinst.txt`, `postinst.txt`, `prerm.txt`, and `postrm.txt`, where present.
 
-**注意：本包没有官方发布者签名验证能力。下载后的 SHA-256 仅用于识别文件与防止审核后被替换，并不证明发布者身份。信任链依赖你确认的官方 HTTPS 来源。** 工具包自身的校验摘要也用于完整性检查，不替代代码审核。
+**Important: this toolkit does not verify a publisher signature for the official package. The recorded SHA-256 identifies the downloaded file and detects changes after review; it does not authenticate the publisher. Trust depends on the official HTTPS source you verify.** The toolkit's own checksums likewise check integrity, not replace code review.
 
-尤其注意官方卸载脚本：先前检查到的版本在卸载时会清理产品用户数据，不能把 `apt remove uuyc` 当成无损回滚。本工具的卸载命令不会调用官方卸载。
+Pay particular attention to the official uninstall scripts: the inspected version removes product user data during uninstallation. Do not treat `apt remove uuyc` as a lossless rollback. This toolkit's uninstall command does not invoke the official uninstaller.
 
-若新服务器已经安装好官方 `uuyc`，可跳过下载，安装时使用 `--use-installed-uuyc`。须先正常关闭已有 UU GUI，但不要为了在当前正在使用的服务器上测试而关闭它。
+If official `uuyc` is already installed on the new server, skip the download and install with `--use-installed-uuyc`. Close any existing UU GUI normally first, but do not interrupt an active session merely to test this toolkit on a server currently in use.
 
-## 4. 安装工具和依赖
+## 4. Install the toolkit and dependencies
 
-审核完毕后：
+After reviewing the package:
 
 ```bash
 sudo python3 install.py --install --user ubuntu
 ```
 
-或者复用已经安装的官方客户端：
+Or reuse an already installed official client:
 
 ```bash
 sudo python3 install.py --install --user ubuntu --use-installed-uuyc
 ```
 
-安装前会显示 apt 模拟计划，要求你在终端输入 `INSTALL`。若计划需要升级或移除现有软件包，会停止让你单独审核；不会静默进行大规模升级。只接受同版本已安装官方包，不自动降级或跨版本升级。
+The installer shows an apt simulation and asks you to type `INSTALL` in your terminal. If the plan requires upgrading or removing existing packages, it stops for separate review instead of silently making broad changes. When using a downloaded package alongside an existing UU installation, the versions must match; automatic downgrades and cross-version upgrades are refused.
 
-安装范围：
+Installation includes:
 
-- Ubuntu 仓库依赖，包括 `xvfb openbox x11vnc novnc websockify xauth fonts-wqy-microhei`、Python 3、D-Bus/PAM 支持和基础检查工具。
-- `/opt/uu-headless-login/`：3 个运行脚本。
-- `/etc/uu-headless-login/config.json`：用户名、显示器与端口，不含账号密码。
-- `/etc/systemd/system/uu-headless-login.service`：正式可管理的会话服务。
-- `/usr/local/bin/uu-headless`：管理命令。
+- Ubuntu repository dependencies, including `xvfb openbox x11vnc novnc websockify xauth fonts-wqy-microhei`, Python 3, D-Bus/PAM support, and basic diagnostic tools.
+- `/opt/uu-headless-login/`: three runtime scripts.
+- `/etc/uu-headless-login/config.json`: username, display, and ports; no account passwords.
+- `/etc/systemd/system/uu-headless-login.service`: the managed session service.
+- `/usr/local/bin/uu-headless`: the management command.
 
-**安装完成不会自动启动虚拟桌面，也不会默认开机启动。** 官方 deb 自己的维护脚本可能启动官方服务。依赖安装失败会停止；已由 apt 安装的部分不会被自动卸载。
+**Installation does not start the virtual desktop or enable it at boot.** The official deb's own maintainer scripts may start official services. A dependency installation failure stops the installer; packages already installed by apt are not automatically removed.
 
-## 5. 启动与打开登录页面
+## 5. Start the session and open the login page
 
 ```bash
 sudo uu-headless start
 sudo uu-headless access
 ```
 
-`start` 创建虚拟 X11 会话并激活其虚拟终端。它会改变本机活动 seat 的 tty，适合没有正在使用的实体桌面的服务器；不会重启 Tailscale、关闭 SSH 或终止其他用户的会话。停止时尽力恢复原活动 tty，若期间有人切换了桌面则不抢回。
+`start` creates a virtual X11 session and activates its virtual terminal. It changes the active TTY on the local seat and is intended for servers without a physical desktop in use. It does not restart Tailscale, close SSH, or terminate other users' sessions. On shutdown, it attempts to restore the previous active TTY without taking the seat back if someone has switched desktops in the meantime.
 
-`access` 只在你自己的交互终端显示随机生成的 **VNC 访问密码**，不输出到非交互调用，也不会显示 UU 登录密码。
+`access` displays the randomly generated **VNC access password** only in your interactive terminal. It refuses non-interactive output and does not display your UU account password.
 
-在你的电脑上建立 SSH 隧道，把 `SERVER` 换成服务器地址：
+On your own computer, open an SSH tunnel, replacing `SERVER` with the server address:
 
 ```bash
 ssh -N -L 127.0.0.1:16080:127.0.0.1:16080 ubuntu@SERVER
 ```
 
-保持隧道运行，然后在你电脑的浏览器打开：
+Keep the tunnel running, then open this URL in your computer's browser:
 
 <http://127.0.0.1:16080/vnc.html?autoconnect=1&resize=scale>
 
-输入 `access` 显示的 VNC 密码，进入官方 UU 界面，使用正常的扫码或短信流程登录。SSH 是自定义端口时加 `-p 端口号`。本机 16080 被占用时，可把 `-L` 左侧端口改为 16081，然后访问本机 16081。
+Enter the VNC password shown by `access`, then sign in through the official UU interface using its normal QR-code or SMS flow. For a custom SSH port, add `-p PORT`. If local port 16080 is occupied, change the first port in `-L` to 16081 and open local port 16081 in your browser instead.
 
-使用 Cursor Remote SSH 时，也可以在 Ports 中把服务器 `16080` 转发到本机；不要把转发可见性设置为公共。**无需在云安全组或 UFW 开放 15900/16080。**
+With Cursor Remote SSH, you can also forward server port `16080` locally through the Ports panel. Do not make the forwarded port public. **You do not need to open ports 15900/16080 in cloud security groups or UFW.**
 
-二维码过期或提示已使用时，关闭登录弹窗后重新打开，获取新二维码；不要复用之前的截图。
+If a QR code expires or is reported as already used, close and reopen the login dialog to obtain a fresh code. Do not reuse an old screenshot.
 
-## 6. 确认登录与日常管理
+## 6. Verify login and manage the session
 
 ```bash
 sudo uu-headless status
 sudo systemctl status uu-headless-login.service --no-pager
 ```
 
-官方状态应包含 `isLoggedIn: true`，并核对 `serviceStatus`、`networkStatus`。仅 `ActiveState=active` 代表虚拟环境运行，不代表账号已登录。也可在桌面所属用户下直接执行 `uuyc-cli status --json`。
+Check for `isLoggedIn: true` in the official status, along with `serviceStatus` and `networkStatus`. `ActiveState=active` alone means the virtual environment is running, not that the account is signed in. You can also run `uuyc-cli status --json` directly as the desktop owner.
 
 ```bash
-sudo uu-headless stop      # 停止虚拟会话，不删除官方账号数据
-sudo uu-headless start     # 再次启动；若已经运行则不重启
-sudo uu-headless enable    # 可选：启用开机启动，不重启当前会话
-sudo uu-headless disable   # 取消开机启动，不停止当前会话
+sudo uu-headless stop      # Stop the virtual session without deleting official account data
+sudo uu-headless start     # Start again; do not restart an already running session
+sudo uu-headless enable    # Optional: enable at boot without restarting the current session
+sudo uu-headless disable   # Disable at boot without stopping the current session
 ```
 
-请先确认正常登录，再自行决定是否开机启动。本次未验证重启后登录保持。虚拟服务不自动无限重启，避免反复抢占 seat 或冲击官方客户端；异常应先检查日志再手动启动。
+Confirm login works before deciding whether to enable startup at boot. Login persistence across reboots has not been validated. The virtual session does not restart indefinitely on failure, avoiding repeated seat activation or repeated launches of the official client. Check the logs before starting it again manually.
 
-`stop` 只停止本工具的 GUI/显示器及其子进程，不注销 UU 账号、不停止官方 socket/supervisor，也不承诺终止所有由官方守护进程处理的远程连接。要完全停用官方远程服务，应先确认没有人在使用，再依据官方服务说明操作。
+`stop` stops only this toolkit's GUI/display and child processes. It does not sign out of UU, stop the official socket/supervisor, or guarantee that every remote connection handled by official daemons ends. To disable the official remote service completely, first confirm it is not in use, then follow the official service instructions.
 
-## 安全与敏感文件
+## Security and sensitive files
 
-- Xvfb 带 Xauthority，并使用 `-nolisten tcp`。
-- x11vnc 只监听 IPv4 `127.0.0.1`，明确使用 `-noipv6 -rfbportv6 -1`，避免额外 IPv6 默认监听器。
-- noVNC/websockify 只监听 `127.0.0.1`；启动时还会检查实际监听地址。
-- VNC 传统密码协议只支持 8 字符，不能代替加密传输或公共入口认证，因此**必须使用 SSH 隧道，不要公网暴露**。
-- 本机其他用户也可以接触 loopback 端口；不适合不可信多租户服务器。VNC 登录后可操作整个该用户的桌面，不只是扫码页面。
-- 运行数据放在桌面用户的 `~/.local/share/uu-headless-login/`，目录 `0700`，文件 `0600`。包含访问密码、Xauthority、私有日志和环境恢复记录；不要上传 GitHub、放进 ZIP 或发给别人。
-- 新启动会更新 Xauthority；已有随机 VNC 密码保留以便继续管理，不在命令行参数中泄露密码。
+- Xvfb uses Xauthority and `-nolisten tcp`.
+- x11vnc listens only on IPv4 `127.0.0.1`, with explicit `-noipv6 -rfbportv6 -1` options to prevent an additional default IPv6 listener.
+- noVNC/websockify listens only on `127.0.0.1`; actual listener addresses are checked during startup.
+- Traditional VNC authentication supports only eight password characters. It is not a substitute for encrypted transport or authentication suitable for a public endpoint. **Always use an SSH tunnel; do not expose the service publicly.**
+- Other local users can reach loopback ports. This toolkit is not suitable for servers shared with untrusted tenants. VNC access controls the user's entire desktop, not just the login page.
+- Runtime data is stored in the desktop owner's `~/.local/share/uu-headless-login/`, with directory permissions `0700` and file permissions `0600`. It includes the access password, Xauthority, private logs, and environment recovery records. Do not upload it to GitHub, include it in archives, or share it with others.
+- Each start refreshes Xauthority. The existing random VNC password is retained for continued access, and passwords are not passed as command-line arguments.
 
-## 卸载这个辅助工具
+## Uninstall this toolkit
 
 ```bash
 sudo uu-headless uninstall
 ```
 
-会先停止/取消开机启动本工具，再删除它自己的固定脚本、单位文件和配置。**不会卸载官方 `uuyc`，不会删除 UU 登录信息，不会清理 apt 依赖，也不会自动删除私有日志和 VNC 密码。**
+This stops the toolkit, disables its startup at boot, and removes its own fixed scripts, unit file, and configuration. **It does not uninstall official `uuyc`, delete UU login data, remove apt dependencies, or automatically delete private logs and the VNC password.**
 
-如果你确认不再需要，可由桌面所属用户在文件管理器中手动删除 `~/.local/share/uu-headless-login/`。这不是官方 UU 的账户目录。不要误删其他软件目录。
+If you no longer need the remaining toolkit data, the desktop owner can manually delete `~/.local/share/uu-headless-login/` using a file manager. This is not the official UU account directory. Be careful not to delete unrelated directories.
 
-## 排错
+## Troubleshooting
 
-- 已有 GUI/显示器/TTY 冲突：工具故意拒绝接管。不要在正在使用的机器上重装；选择空闲资源或专用无桌面服务器。
-- 缺少 seat0/PAM session：不适用普通容器。检查 `loginctl`、`libpam-systemd`、D-Bus 和 `/dev/tty2`。不要直接修改全局 PAM 来掩盖警告。
-- 服务退出：查看 `sudo journalctl -u uu-headless-login.service -n 80 --no-pager` 和用户私有目录中的 `xvfb.log`、`openbox.log`、`vnc.log`、`web.log`、`uuyc.log`。日志可能包含账号相关信息，分享前应脱敏。
-- 官方 backend 未运行：检查 `uuyc.service`、`uuyc.socket`、logind 会话的 `Type=x11` 和 `Active=yes`；不要直接以 root 启动 `uuyc_server`。
-- 新官方版本不兼容：先停下来审核；不关闭安全机制、不盲目修改版本号、不假设旧版本账号文件可以拷贝复用。
-- 非正常断电可能留下用户 systemd 环境或 display 锁；正常停止会有条件地恢复本工具改过的环境。异常情况下参考私有 `manager-before.json` 人工检查，不自动删除陌生锁文件。
+- **Existing GUI, display, or TTY conflict:** the toolkit deliberately refuses to take over. Do not reinstall over an active session; choose available resources or a dedicated headless server.
+- **Missing seat0 or PAM session:** ordinary containers are not supported. Check `loginctl`, `libpam-systemd`, D-Bus, and `/dev/tty2`. Do not modify global PAM configuration merely to hide warnings.
+- **Service exits:** inspect `sudo journalctl -u uu-headless-login.service -n 80 --no-pager` and the owner's private `xvfb.log`, `openbox.log`, `vnc.log`, `web.log`, and `uuyc.log` files. Logs may contain account information; redact them before sharing.
+- **Official backend is not running:** check `uuyc.service`, `uuyc.socket`, and that the logind session has `Type=x11` and `Active=yes`. Do not launch `uuyc_server` directly as root.
+- **A newer official version is incompatible:** stop and review the changes. Do not disable security controls, blindly change version identifiers, or assume older account files can be copied between installations.
+- **Unexpected shutdown:** stale user-manager environment settings or display locks may remain. Normal shutdown conditionally restores settings changed by this toolkit. After an abnormal shutdown, inspect the private `manager-before.json` file before manual recovery; do not automatically delete unfamiliar lock files.

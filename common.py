@@ -8,7 +8,7 @@ import socket
 import stat
 import subprocess
 
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 UNIT = 'uu-headless-login.service'
 INSTALL_DIR = Path('/opt/uu-headless-login')
 CONFIG = Path('/etc/uu-headless-login/config.json')

@@ -217,6 +217,7 @@ class PackageTests(unittest.TestCase):
         import build
         names = set(build.FILES)
         self.assertIn('README.md', names)
+        self.assertIn('README.zh-CN.md', names)
         self.assertNotIn('artifacts/uuyc.deb', names)
         self.assertFalse(any(value.endswith(('.log', '.deb', '.png', '.enc', '.key')) for value in names))
         for name in names:
@@ -225,8 +226,24 @@ class PackageTests(unittest.TestCase):
         self.assertIn("'-noipv6', '-rfbportv6', '-1'", source)
         self.assertIn("'-nolisten', 'tcp'", source)
         for forbidden in ('/home/ubuntu', 'accounts.enc', 'id_rsa', 'targetDeviceId', 'vault.key'):
-            for name in ('common.py', 'control.py', 'install.py', 'session.py', 'README.md'):
+            for name in ('common.py', 'control.py', 'install.py', 'session.py', 'README.md', 'README.zh-CN.md'):
                 self.assertNotIn(forbidden, (ROOT/name).read_text())
+
+    def test_readme_language_links_and_commands_match(self):
+        import re
+        english = (ROOT/'README.md').read_text()
+        chinese = (ROOT/'README.zh-CN.md').read_text()
+        for text in (english, chinese):
+            navigation = text.splitlines()[2]
+            self.assertIn('(README.md)', navigation)
+            self.assertIn('(README.zh-CN.md)', navigation)
+            self.assertNotIn('uu-headless-login-dist/', text)
+
+        def commands(text):
+            blocks = re.findall(r'```bash\n(.*?)\n```', text, re.DOTALL)
+            return [[line.split(' #', 1)[0].rstrip() for line in block.splitlines()] for block in blocks]
+
+        self.assertEqual(commands(english), commands(chinese))
 
     def test_installer_has_no_auto_start_or_boot_enable(self):
         source = (ROOT/'install.py').read_text()

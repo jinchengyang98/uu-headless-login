@@ -7,8 +7,8 @@ import zipfile
 
 from common import VERSION
 
-FILES = ('README.md', 'requirements.txt', '.gitignore', 'common.py', 'install.py',
-         'session.py', 'control.py', 'build.py', 'tests/test_toolkit.py')
+FILES = ('README.md', 'README.zh-CN.md', 'requirements.txt', '.gitignore', 'common.py',
+         'install.py', 'session.py', 'control.py', 'build.py', 'tests/test_toolkit.py')
 
 
 def build():
